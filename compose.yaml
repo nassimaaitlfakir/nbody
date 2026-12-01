@@ -1,0 +1,57 @@
+services:
+  store:
+    build:
+      context: ./store
+      dockerfile: Dockerfile
+    image: nbody-store:dev
+    environment:
+      PORT: "4000"
+      DATA_DIR: /data
+    volumes:
+      - store-data:/data
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    image: nbody-gateway:dev
+    environment:
+      PORT: "3000"
+      STORE_URL: http://store:4000
+      LEASE_MS: "15000"
+    depends_on:
+      - store
+    restart: unless-stopped
+
+  worker-node:
+    build:
+      context: ./worker-node
+      dockerfile: Dockerfile
+    image: nbody-worker-node:dev
+    environment:
+      GATEWAY_URL: http://gateway:3000
+      POLL_MS: "1000"
+      STEP_DELAY_MS: "40"
+      INTERACTIONS: "0"
+    deploy:
+      replicas: 1
+    depends_on:
+      - gateway
+    restart: unless-stopped
+
+  front:
+    build:
+      context: ./front
+      dockerfile: Dockerfile
+    image: nbody-front:dev
+    environment:
+      GATEWAY_URL: http://gateway:3000
+    ports:
+      - "8080:80"
+    depends_on:
+      - gateway
+    restart: unless-stopped
+
+volumes:
+  store-data:
