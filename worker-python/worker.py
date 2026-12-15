@@ -1,39 +1,57 @@
-import os
-import socket
-import time
 import json
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError
 import math
-from urllib.parse import quote
+import os
 import signal
+import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
 
-GATEWAY_URL = os.getenv("GATEWAY_URL", "http://localhost:3000")
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+import numpy as np
+from numba import njit
+
+
+# Configuration
+
+GATEWAY_URL = os.getenv(
+    "GATEWAY_URL", "http://localhost:3000"
+).rstrip("/")
+
 POLL_MS = int(os.getenv("POLL_MS", "1000"))
 STEP_DELAY_MS = int(os.getenv("STEP_DELAY_MS", "40"))
 METRICS_PORT = int(os.getenv("METRICS_PORT", "9100"))
 NAME = os.getenv("WORKER_NAME", socket.gethostname())
 
 INTERACTIONS = os.getenv("INTERACTIONS", "0").lower() in (
-    "1",
-    "true",
-    "oui",
+    "1", "true", "oui"
 )
 
 LANG = "python"
+stopping = False
 
 
 def sleep_ms(milliseconds):
     time.sleep(milliseconds / 1000)
+
+
+def request_stop(signum, frame):
+    global stopping
+    print("arrêt demandé : fin du pas en cours", flush=True)
+    stopping = True
+
+
+# Communication HTTP
 
 def call(method, path, body=None):
     data = None
     headers = {}
 
     if body is not None:
-        data = json.dumps(body).encode("utf-8")
+        data = json.dumps(body, allow_nan=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
     request = Request(
@@ -58,33 +76,37 @@ def call(method, path, body=None):
     except HTTPError as error:
         status = error.code
         error.close()
+        return {"status": status, "body": None}
 
-        return {
-            "status": status,
-            "body": None,
-        }
+
+# Calcul physique compilé
+
+@njit(cache=True)
 def r5(value):
-    return math.floor(value * 100000 + 0.5) / 100000
+    scaled = value * 100000.0
+    lower = math.floor(scaled)
+
+    # Arrondi vers +inf en cas d'égalité, comme Math.round.
+    if scaled - lower >= 0.5:
+        lower += 1
+
+    return lower / 100000.0
 
 
-def step(galaxy, state, others):
-    dt = galaxy["dt"]
-    eps = galaxy["eps"]
-
-    pos = state["pos"]
-    vel = state["vel"]
-    mass = state["mass"]
-
+@njit(cache=True, nogil=True, fastmath=False)
+def calculate_step(pos, vel, mass, dt, eps, other_centers, other_masses):
     n = len(mass)
     eps_squared = eps * eps
 
-    new_pos = [0.0] * (n * 3)
-    new_vel = [0.0] * (n * 3)
+    new_pos = np.empty(n * 3, dtype=np.float64)
+    new_vel = np.empty(n * 3, dtype=np.float64)
 
     for i in range(n):
-        xi = pos[3 * i]
-        yi = pos[3 * i + 1]
-        zi = pos[3 * i + 2]
+        offset = 3 * i
+
+        xi = pos[offset]
+        yi = pos[offset + 1]
+        zi = pos[offset + 2]
 
         ax = 0.0
         ay = 0.0
@@ -94,9 +116,11 @@ def step(galaxy, state, others):
             if j == i:
                 continue
 
-            dx = pos[3 * j] - xi
-            dy = pos[3 * j + 1] - yi
-            dz = pos[3 * j + 2] - zi
+            other_offset = 3 * j
+
+            dx = pos[other_offset] - xi
+            dy = pos[other_offset + 1] - yi
+            dz = pos[other_offset + 2] - zi
 
             distance_squared = (
                 dx * dx + dy * dy + dz * dz + eps_squared
@@ -110,14 +134,14 @@ def step(galaxy, state, others):
             ay += factor * dy
             az += factor * dz
 
-        for other in others:
-            dx = other["com"][0] - xi
-            dy = other["com"][1] - yi
-            dz = other["com"][2] - zi
+        for j in range(len(other_masses)):
+            dx = other_centers[j, 0] - xi
+            dy = other_centers[j, 1] - yi
+            dz = other_centers[j, 2] - zi
 
-            distance_squared = dx * dx + dy * dy + dz * dz + 1
+            distance_squared = dx * dx + dy * dy + dz * dz + 1.0
 
-            factor = other["mass"] / (
+            factor = other_masses[j] / (
                 distance_squared * math.sqrt(distance_squared)
             )
 
@@ -125,25 +149,49 @@ def step(galaxy, state, others):
             ay += factor * dy
             az += factor * dz
 
-        vx = vel[3 * i] + ax * dt
-        vy = vel[3 * i + 1] + ay * dt
-        vz = vel[3 * i + 2] + az * dt
+        vx = vel[offset] + ax * dt
+        vy = vel[offset + 1] + ay * dt
+        vz = vel[offset + 2] + az * dt
 
-        new_vel[3 * i] = r5(vx)
-        new_vel[3 * i + 1] = r5(vy)
-        new_vel[3 * i + 2] = r5(vz)
+        new_vel[offset] = r5(vx)
+        new_vel[offset + 1] = r5(vy)
+        new_vel[offset + 2] = r5(vz)
 
-        new_pos[3 * i] = r5(xi + vx * dt)
-        new_pos[3 * i + 1] = r5(yi + vy * dt)
-        new_pos[3 * i + 2] = r5(zi + vz * dt)
+        # Les positions utilisent les vitesses avant leur arrondi.
+        new_pos[offset] = r5(xi + vx * dt)
+        new_pos[offset + 1] = r5(yi + vy * dt)
+        new_pos[offset + 2] = r5(zi + vz * dt)
 
+    return new_pos, new_vel
+
+
+def prepare_state(state):
     return {
-        "step": state["step"] + 1,
-        "t": r5(state["t"] + dt),
-        "pos": new_pos,
-        "vel": new_vel,
-        "mass": mass,
+        "step": state["step"],
+        "t": state["t"],
+        "pos": np.asarray(state["pos"], dtype=np.float64),
+        "vel": np.asarray(state["vel"], dtype=np.float64),
+        "mass": np.asarray(state["mass"], dtype=np.float64),
     }
+
+
+def warm_up():
+    print("préparation du calcul Numba...", flush=True)
+
+    calculate_step(
+        np.zeros(3, dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+        np.ones(1, dtype=np.float64),
+        0.03,
+        0.2,
+        np.empty((0, 3), dtype=np.float64),
+        np.empty(0, dtype=np.float64),
+    )
+
+    print("calcul Numba prêt", flush=True)
+
+
+# Interactions et publication des états
 
 def apply_interactions(galaxy, state):
     worker_name = quote(NAME, safe="")
@@ -158,16 +206,16 @@ def apply_interactions(galaxy, state):
         return None
 
     if response["status"] != 200:
-        raise RuntimeError(
-            f"interactions → {response['status']}"
-        )
+        raise RuntimeError(f"interactions → {response['status']}")
 
     added = 0
 
     for interaction in response["body"]:
-        state["pos"].extend(interaction["pos"])
-        state["vel"].extend(interaction["vel"])
-        state["mass"].extend(interaction["mass"])
+        for key in ("pos", "vel", "mass"):
+            state[key] = np.concatenate((
+                state[key],
+                np.asarray(interaction[key], dtype=np.float64),
+            ))
 
         count = len(interaction["mass"])
         added += count
@@ -181,6 +229,7 @@ def apply_interactions(galaxy, state):
 
     return added
 
+
 def put_state(galaxy_id, state, ms, with_mass):
     body = {
         "worker": NAME,
@@ -188,12 +237,12 @@ def put_state(galaxy_id, state, ms, with_mass):
         "ms": ms,
         "step": state["step"],
         "t": state["t"],
-        "pos": state["pos"],
-        "vel": state["vel"],
+        "pos": state["pos"].tolist(),
+        "vel": state["vel"].tolist(),
     }
 
     if with_mass:
-        body["mass"] = state["mass"]
+        body["mass"] = state["mass"].tolist()
 
     return call(
         "PUT",
@@ -201,22 +250,8 @@ def put_state(galaxy_id, state, ms, with_mass):
         body,
     )
 
-stopping = False
 
-
-def request_stop(signum, frame):
-    global stopping
-
-    print(
-        "arrêt demandé : fin du pas en cours",
-        flush=True,
-    )
-
-    stopping = True
-
-
-signal.signal(signal.SIGTERM, request_stop)
-signal.signal(signal.SIGINT, request_stop)
+# Métriques Prometheus
 
 BUCKETS = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30]
 
@@ -261,11 +296,9 @@ def metrics_text():
         "# HELP nbody_worker_steps_total Pas calculés",
         "# TYPE nbody_worker_steps_total counter",
         f"nbody_worker_steps_total{{{label}}} {steps}",
-
         "# HELP nbody_worker_busy 1 si occupé, 0 sinon",
         "# TYPE nbody_worker_busy gauge",
         f"nbody_worker_busy{{{label}}} {busy}",
-
         "# HELP nbody_worker_step_seconds Durée de calcul d'un pas",
         "# TYPE nbody_worker_step_seconds histogram",
     ]
@@ -279,7 +312,6 @@ def metrics_text():
     lines.extend([
         f'nbody_worker_step_seconds_bucket'
         f'{{{label},le="+Inf"}} {count}',
-
         f"nbody_worker_step_seconds_sum{{{label}}} {total}",
         f"nbody_worker_step_seconds_count{{{label}}} {count}",
     ])
@@ -319,20 +351,40 @@ def start_metrics_server():
     except OSError as error:
         print(
             f"métriques : port {METRICS_PORT} indisponible "
-            f"({error}) ; le worker continue sans métriques",
+            f"({error}) ; poursuite sans métriques",
             flush=True,
         )
         return None
 
-    thread = threading.Thread(
+    threading.Thread(
         target=server.serve_forever,
         daemon=True,
-    )
-    thread.start()
+    ).start()
 
     return server
 
-def simulate(galaxy, state):
+
+# Simulation et arrêt propre
+
+def release_galaxy(galaxy_id):
+    response = call(
+        "POST",
+        f"/api/galaxies/{galaxy_id}/release",
+        {"worker": NAME},
+    )
+
+    print(
+        f"libération de la galaxie {galaxy_id} : "
+        f"HTTP {response['status']}",
+        flush=True,
+    )
+
+
+def simulate(galaxy, raw_state):
+    state = prepare_state(raw_state)
+    mass_changed = False
+    owns_galaxy = True
+
     print(
         f"galaxie {galaxy['id']} adoptée au pas "
         f"{state['step']} / {galaxy['steps']} "
@@ -340,96 +392,102 @@ def simulate(galaxy, state):
         flush=True,
     )
 
-    mass_changed = False
+    try:
+        while not stopping and state["step"] < galaxy["steps"]:
+            added = apply_interactions(galaxy, state)
 
-    while not stopping and state["step"] < galaxy["steps"]:
-        added = apply_interactions(galaxy, state)
+            if added is None:
+                owns_galaxy = False
+                print(f"galaxie {galaxy['id']} perdue", flush=True)
+                return
 
-        if added is None:
-            print(
-                f"galaxie {galaxy['id']} perdue "
-                "(en pause, supprimée ou reprise)",
-                flush=True,
-            )
-            return
+            if added > 0:
+                mass_changed = True
 
-        if added > 0:
-            mass_changed = True
+            others = []
 
-        others = []
+            if INTERACTIONS:
+                field = call("GET", "/api/galaxies/field")
+                others = [
+                    other
+                    for other in (field["body"] or [])
+                    if other["id"] != galaxy["id"]
+                ]
 
-        if INTERACTIONS:
-            field = call("GET", "/api/galaxies/field")
+            other_centers = np.asarray(
+                [other["com"] for other in others],
+                dtype=np.float64,
+            ).reshape((-1, 3))
 
-            others = [
-                other
-                for other in (field["body"] or [])
-                if other["id"] != galaxy["id"]
-            ]
-
-        started_at = time.perf_counter()
-        state = step(galaxy, state, others)
-
-        elapsed_ms = (time.perf_counter() - started_at) * 1000
-        ms = math.floor(elapsed_ms * 10 + 0.5) / 10
-
-        observe(ms / 1000)
-
-        sleep_ms(STEP_DELAY_MS)
-
-        response = put_state(
-            galaxy["id"],
-            state,
-            ms,
-            mass_changed,
-        )
-
-        if response["status"] in (404, 409):
-            print(
-                f"galaxie {galaxy['id']} perdue "
-                f"(HTTP {response['status']})",
-                flush=True,
-            )
-            return
-
-        if response["status"] != 204:
-            raise RuntimeError(
-                f"state → {response['status']}"
+            other_masses = np.asarray(
+                [other["mass"] for other in others],
+                dtype=np.float64,
             )
 
-        mass_changed = False
+            started_at = time.perf_counter()
 
-        if state["step"] % 100 == 0:
-            print(
-                f"galaxie {galaxy['id']} : "
-                f"pas {state['step']} ({ms} ms)",
-                flush=True,
+            new_pos, new_vel = calculate_step(
+                state["pos"],
+                state["vel"],
+                state["mass"],
+                float(galaxy["dt"]),
+                float(galaxy["eps"]),
+                other_centers,
+                other_masses,
             )
 
-    if stopping:
-        response = call(
-            "POST",
-            f"/api/galaxies/{galaxy['id']}/release",
-            {"worker": NAME},
-        )
+            state["pos"] = new_pos
+            state["vel"] = new_vel
+            state["step"] += 1
+            state["t"] = r5(state["t"] + galaxy["dt"])
 
-        if response["status"] == 204:
-            print(
-                f"galaxie {galaxy['id']} rendue "
-                f"au pas {state['step']}",
-                flush=True,
+            elapsed_ms = (time.perf_counter() - started_at) * 1000
+            ms = math.floor(elapsed_ms * 10 + 0.5) / 10
+
+            observe(ms / 1000)
+            sleep_ms(STEP_DELAY_MS)
+
+            response = put_state(
+                galaxy["id"], state, ms, mass_changed
             )
-        else:
-            print(
-                f"libération de la galaxie {galaxy['id']} : "
-                f"HTTP {response['status']}",
-                flush=True,
-            )
-    else:
-        print(
-            f"galaxie {galaxy['id']} terminée",
-            flush=True,
-        )
+
+            if response["status"] in (404, 409):
+                owns_galaxy = False
+                print(
+                    f"galaxie {galaxy['id']} perdue "
+                    f"(HTTP {response['status']})",
+                    flush=True,
+                )
+                return
+
+            if response["status"] != 204:
+                raise RuntimeError(
+                    f"state → {response['status']}"
+                )
+
+            mass_changed = False
+
+            if state["step"] % 100 == 0:
+                print(
+                    f"galaxie {galaxy['id']} : "
+                    f"pas {state['step']} ({ms} ms)",
+                    flush=True,
+                )
+
+        if not stopping:
+            print(f"galaxie {galaxy['id']} terminée", flush=True)
+
+    finally:
+        if stopping and owns_galaxy:
+            try:
+                release_galaxy(galaxy["id"])
+            except Exception as error:
+                print(
+                    f"libération impossible ({error}) ; "
+                    "le bail expirera",
+                    flush=True,
+                )
+
 
 def loop():
     print(
@@ -444,14 +502,12 @@ def loop():
             claim = call(
                 "POST",
                 "/api/galaxies/claim",
-                {
-                    "worker": NAME,
-                    "lang": LANG,
-                },
+                {"worker": NAME, "lang": LANG},
             )
 
             if claim["status"] == 204:
-                sleep_ms(POLL_MS)
+                if not stopping:
+                    sleep_ms(POLL_MS)
                 continue
 
             if claim["status"] != 200:
@@ -460,36 +516,26 @@ def loop():
                 )
 
             set_busy(1)
-
             simulate(
                 claim["body"]["galaxy"],
                 claim["body"]["state"],
             )
 
         except Exception as error:
-            print(
-                f"erreur du worker ({error}), "
-                f"nouvel essai dans {POLL_MS} ms",
-                flush=True,
-            )
+            print(f"erreur du worker : {error}", flush=True)
 
-            sleep_ms(POLL_MS)
+            if not stopping:
+                sleep_ms(POLL_MS)
 
         finally:
             set_busy(0)
 
 
 if __name__ == "__main__":
-    metrics_server = start_metrics_server()
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
 
-    try:
-        loop()
-    finally:
-        if metrics_server is not None:
-            metrics_server.shutdown()
-            metrics_server.server_close()
-
-if __name__ == "__main__":
+    warm_up()
     metrics_server = start_metrics_server()
 
     try:
