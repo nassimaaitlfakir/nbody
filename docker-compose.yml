@@ -39,6 +39,23 @@ services:
     depends_on:
       - gateway
     restart: unless-stopped
+  
+  worker-python:
+    build:
+      context: ./worker-python
+      dockerfile: Dockerfile
+    image: nbody-worker-python:dev
+    environment:
+      GATEWAY_URL: http://gateway:3000
+      POLL_MS: "1000"
+      STEP_DELAY_MS: "40"
+      INTERACTIONS: "0"
+      METRICS_PORT: "9100"
+    deploy:
+      replicas: 1
+    depends_on:
+      - gateway
+    restart: unless-stopped
 
   front:
     build:
