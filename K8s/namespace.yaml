@@ -1,0 +1,10 @@
+##hindique à Kubernetes quelle version de son API utiliser pour décrire cet objet. C’est la version de l’API de l’objet Namespace.
+apiVersion: v1
+##indique le type d’objet à créer.
+kind: Namespace
+metadata:
+##indique le nom du namespace à créer.
+  name: nbody
+
+##Un namespace est un espace nommé à l’intérieur d’un cluster Kubernetes.
+## Il permet de regrouper les ressources d’un projet.

@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: front-deployment
+  namespace: nbody
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: front
+  template:
+    metadata:
+      labels:
+        app: front
+    spec:
+      imagePullSecrets:
+        - name: registry-credentials
+      containers:
+        - name: front
+          image: ghcr.io/nassimaaitlfakir/nbody-front:v1
+          ports:
+            - containerPort: 80
+          env:
+            - name: GATEWAY_URL
+              value: "http://gateway:3000"
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: front
+  namespace: nbody
+spec:
+  type: ClusterIP
+  selector:
+    app: front
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 80

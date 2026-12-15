@@ -1,0 +1,32 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-node-deployment
+  namespace: nbody
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: worker-node
+  template:
+    metadata:
+      labels:
+        app: worker-node
+    spec:
+      imagePullSecrets:
+        - name: registry-credentials
+      containers:
+        - name: worker-node
+          image: ghcr.io/nassimaaitlfakir/nbody-worker-node:v1
+          ports:
+            - name: metrics
+              containerPort: 9100
+          env:
+            - name: GATEWAY_URL
+              value: "http://gateway:3000"
+            - name: POLL_MS
+              value: "1000"
+            - name: STEP_DELAY_MS
+              value: "40"
+            - name: INTERACTIONS
+              value: "0"
